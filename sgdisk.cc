@@ -16,6 +16,7 @@
 #include <iostream>
 #include <sstream>
 #include <errno.h>
+#include <stdio.h>
 #include <fcntl.h>
 #include <unistd.h>
 
@@ -26,19 +27,60 @@ using namespace std;
 
 #define MAX_OPTIONS 50
 
+namespace {
+
+/*
+ * Sends stdout and stderr to /dev/null while the partition table is read (the
+ * underlying library prints to both) and restores them on every return: the
+ * caller is a long-running process (recovery) that logs to them.
+ */
+class SilenceStdio {
+  public:
+    SilenceStdio()
+        : stdout_fd_(fcntl(STDOUT_FILENO, F_DUPFD_CLOEXEC, 0)),
+          stderr_fd_(fcntl(STDERR_FILENO, F_DUPFD_CLOEXEC, 0)) {
+        flush();
+        int null_fd = open("/dev/null", O_WRONLY | O_CLOEXEC);
+        if (null_fd >= 0) {
+            if (stdout_fd_ >= 0) dup2(null_fd, STDOUT_FILENO);
+            if (stderr_fd_ >= 0) dup2(null_fd, STDERR_FILENO);
+            close(null_fd);
+        }
+    }
+    ~SilenceStdio() {
+        flush();
+        restore(stdout_fd_, STDOUT_FILENO);
+        restore(stderr_fd_, STDERR_FILENO);
+    }
+    SilenceStdio(const SilenceStdio&) = delete;
+    SilenceStdio& operator=(const SilenceStdio&) = delete;
+
+  private:
+    static void flush() {
+        cout.flush();
+        cerr.flush();
+        fflush(stdout);
+        fflush(stderr);
+    }
+    static void restore(int saved, int fd) {
+        if (saved >= 0) {
+            dup2(saved, fd);
+            close(saved);
+        }
+    }
+    const int stdout_fd_;
+    const int stderr_fd_;
+};
+
+}  // namespace
+
 int sgdisk_read(const char* device, sgdisk_partition_table& ptbl,
                 vector<sgdisk_partition>& partitions) {
     BasicMBRData mbrData;
     GPTData gptData;
     GPTPart partData;
-    int numParts = 0;
 
-    /* Silence noisy underlying library */
-    int stdout_fd = dup(STDOUT_FILENO);
-    int stderr_fd = dup(STDERR_FILENO);
-    int silence = open("/dev/null", 0);
-    dup2(silence, STDOUT_FILENO);
-    dup2(silence, STDERR_FILENO);
+    SilenceStdio silence;
 
     if (!mbrData.ReadMBRData((string) device)) {
         cerr << "Failed to read MBR" << endl;
@@ -87,12 +129,6 @@ int sgdisk_read(const char* device, sgdisk_partition_table& ptbl,
         return 10;
     }
 
-    fflush(stdout);
-    fflush(stderr);
-    dup2(stdout_fd, STDOUT_FILENO);
-    dup2(stderr_fd, STDERR_FILENO);
-    close(silence);
-
     return 0;
 }
 
@@ -131,7 +167,7 @@ static int android_dump(const char* device) {
     return rc;
 }
 
-extern "C" int main(int argc, char *argv[]) {
+int main(int argc, char *argv[]) {
     for (int i = 0; i < argc; i++) {
         if (!strcmp("--android-dump", argv[i])) {
             return android_dump(argv[i + 1]);
